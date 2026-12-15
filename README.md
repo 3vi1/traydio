@@ -24,6 +24,16 @@ A lightweight internet radio player for Linux (KDE Plasma 6 friendly) that lives
 
 ![Traydio Settings dialog showing recording options and paths](resources/settings_1.png)
 
+The latest update adds online station browsing, a persistent Now Playing view, and
+optional online artwork lookup. The new screenshots use sample station and track
+labels; they do not show live Radio Browser results.
+
+![Online station browser with sample jazz stations and a selected result](resources/station_browser.png)
+
+![Now Playing view with sample track details, artwork placeholder, and playback controls](resources/now_playing.png)
+
+![Appearance settings with the optional online album artwork lookup setting](resources/settings_appearance.png)
+
 ## Requirements
 
 - Linux (tested with Wayland)
