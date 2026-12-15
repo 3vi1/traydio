@@ -229,9 +229,19 @@ class StreamPlayer:
             
             # Get image/artwork
             success, sample = tag_list.get_sample("image")
+            if not success or not sample:
+                success, sample = tag_list.get_sample("preview-image")
             if success and sample:
-                # TODO: Handle image data
-                metadata['has_image'] = True
+                buffer = sample.get_buffer()
+                if buffer is not None:
+                    if buffer.get_size() <= 2 * 1024 * 1024:
+                        metadata['image'] = buffer.extract_dup(0, buffer.get_size())
+                    else:
+                        logger.warning("Ignoring stream artwork larger than 2 MiB")
+
+            # GStreamer often delivers title, artist and artwork in separate TAG messages.
+            if metadata and metadata.get('title', self.current_metadata.get('title')) == self.current_metadata.get('title'):
+                metadata = {**self.current_metadata, **metadata}
             
             # Only emit signal if metadata has changed or contains new information
             if metadata and metadata != self.current_metadata:

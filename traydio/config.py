@@ -56,6 +56,7 @@ DEFAULT_CONFIG = {
         }
     ],
     "volume": 0.8,
+    "online_artwork": False,
     "recording_dir": os.path.expanduser("~/Music"),
     "recording_format": "mp3",
     "last_station": "",

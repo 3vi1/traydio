@@ -11,16 +11,18 @@ import os
 import json
 import logging
 
-from PyQt6.QtCore import QObject, Qt, pyqtSignal, QPoint, QTimer
+from PyQt6.QtCore import QObject, Qt, pyqtSignal, QPoint
 from PyQt6.QtWidgets import (
-    QSystemTrayIcon, QMenu, QSlider,
+    QSystemTrayIcon, QMenu,
     QLabel, QMessageBox, QApplication, QDialog, QVBoxLayout
 )
-from PyQt6.QtGui import QIcon, QCursor, QAction, QPixmap
+from PyQt6.QtGui import QIcon, QAction, QActionGroup, QPixmap
 
 from traydio.audio import StreamPlayer
 from traydio.settings import SettingsDialog
 from traydio.config import CONFIG_DIR, CONFIG_FILE, DEFAULT_CONFIG, ensure_config
+from traydio.artwork import ArtworkLoader
+from traydio.now_playing import NowPlayingDialog
 
 # Module-level logger configured lazily to avoid filesystem issues on import
 logger = logging.getLogger(__name__)
@@ -52,8 +54,14 @@ class TraydioApp(QObject):
         # Tray icon state
         self.tray_icon_state = "stopped" if not self.playing else "playing"
 
-        # Keep a reference to a modeless volume popup for reuse
-        self.volume_popup = None
+        self.current_metadata = {}
+        self._unmuted_volume = self.config.get('volume', 1.0) or 0.8
+        self.now_playing = NowPlayingDialog()
+        self.now_playing.volume_changed.connect(self._on_volume_changed)
+        self.now_playing.playback_requested.connect(self.toggle_playback)
+        self.now_playing.mute_requested.connect(self._toggle_mute)
+        self.artwork = ArtworkLoader(self)
+        self.artwork.changed.connect(self._on_artwork_changed)
 
         # Set up audio player
         self.player = StreamPlayer(self.config)
@@ -68,6 +76,8 @@ class TraydioApp(QObject):
 
         # Set up system tray icon
         self.setup_tray()
+        self._sync_volume_controls()
+        self._refresh_now_playing()
 
         # Connect signals
         self.station_changed.connect(self._on_station_changed)
@@ -131,19 +141,37 @@ class TraydioApp(QObject):
 
     def _build_menu(self):
         """Build the system tray menu using QAction items compatible with Wayland."""
-        # Now playing (disabled text)
+        self.now_playing_action = QAction(QIcon.fromTheme("audio-radio"), "Now Playing...", self.tray_menu)
+        self.now_playing_action.triggered.connect(self._show_now_playing)
+        self.tray_menu.addAction(self.now_playing_action)
+
         self.now_playing_text_action = QAction("Not playing", self.tray_menu)
         self.now_playing_text_action.setEnabled(False)
         self.tray_menu.addAction(self.now_playing_text_action)
 
-        # Volume controls (status + open popup)
-        self.volume_status_action = QAction(self._current_volume_text(), self.tray_menu)
-        self.volume_status_action.setEnabled(False)
-        self.tray_menu.addAction(self.volume_status_action)
+        self.playback_action = QAction(self.tray_menu)
+        self.playback_action.triggered.connect(self.toggle_playback)
+        self.tray_menu.addAction(self.playback_action)
 
-        self.volume_adjust_action = QAction("Adjust Volume…", self.tray_menu)
-        self.volume_adjust_action.triggered.connect(self._show_volume_popup)
-        self.tray_menu.addAction(self.volume_adjust_action)
+        # Plain actions also work when Plasma renders the menu over D-Bus.
+        self.volume_menu = self.tray_menu.addMenu(QIcon.fromTheme("audio-volume-high"), self._current_volume_text())
+        self.volume_down_action = self.volume_menu.addAction("Volume down (-5%)")
+        self.volume_down_action.triggered.connect(lambda: self._adjust_volume(-5))
+        self.volume_up_action = self.volume_menu.addAction("Volume up (+5%)")
+        self.volume_up_action.triggered.connect(lambda: self._adjust_volume(5))
+        self.mute_action = self.volume_menu.addAction("Mute")
+        self.mute_action.setCheckable(True)
+        self.mute_action.triggered.connect(self._toggle_mute)
+        self.volume_menu.addSeparator()
+        self.volume_presets = QActionGroup(self.volume_menu)
+        for value in (0, 25, 50, 75, 100):
+            action = self.volume_menu.addAction(f"{value}%")
+            action.setCheckable(True)
+            action.setData(value)
+            self.volume_presets.addAction(action)
+            action.triggered.connect(lambda checked, v=value: self._on_volume_changed(v))
+        self.volume_menu.addSeparator()
+        self.volume_menu.addAction("Volume slider / Now Playing...", self._show_now_playing)
 
         # Record toggle
         self.record_action = QAction("Record", self.tray_menu)
@@ -271,15 +299,19 @@ class TraydioApp(QObject):
         
         # Update current station and UI
         self.current_station = station_name
+        self.current_metadata = {}
+        self.artwork.clear()
         self._update_station_checked_state()
         
         # Play the station
         self.player.play_station(station_data)
         self.playing = True
+        self._refresh_now_playing()
 
         # Update tray icon state and icon
         self.tray_icon_state = "playing"
         self.tray_icon.setIcon(self._get_tray_icon())
+        self.tray_icon.setToolTip(f"traydio - {station_name}")
         
         # Update now playing label
         if hasattr(self, 'now_playing_text_action'):
@@ -297,6 +329,10 @@ class TraydioApp(QObject):
         logger.info("Stopping playback")
         self.player.stop()
         self.playing = False
+        self.current_metadata = {}
+        self.artwork.clear()
+        self._refresh_now_playing()
+        self.tray_icon.setToolTip("traydio - Not playing")
         self.tray_icon_state = "stopped"
         self.tray_icon.setIcon(self._get_tray_icon())
         if hasattr(self, 'now_playing_text_action'):
@@ -322,6 +358,12 @@ class TraydioApp(QObject):
         Args:
             metadata: Dictionary of metadata from stream
         """
+        if not self.playing:
+            return
+        self.current_metadata = metadata.copy()
+        self._refresh_now_playing()
+        self.artwork.update(metadata, self.config.get("online_artwork", False))
+
         # Update the metadata display
         title = metadata.get('title', '')
         artist = metadata.get('artist', '')
@@ -385,97 +427,53 @@ class TraydioApp(QObject):
         Args:
             value: Integer volume value (0-100)
         """
+        value = max(0, min(100, int(value)))
         volume = value / 100.0
+        if volume:
+            self._unmuted_volume = volume
         self.player.set_volume(volume)
         
         # Save to config
         self.config['volume'] = volume
         self._save_config()
         
-        # Update menu text if present
-        if hasattr(self, 'volume_status_action'):
-            self.volume_status_action.setText(self._current_volume_text())
-        
-        # Sync volume popup slider without causing recursion
-        if self.volume_popup is not None and hasattr(self.volume_popup, 'slider'):
-            if self.volume_popup.slider.value() != int(value):
-                self.volume_popup.slider.blockSignals(True)
-                self.volume_popup.slider.setValue(int(value))
-                self.volume_popup.slider.blockSignals(False)
+        self._sync_volume_controls()
 
-    def _show_volume_popup(self):
-        """Show a small modeless volume slider popup (Wayland)."""
-        if self.volume_popup is None:
-            self.volume_popup = QDialog()
-            self.volume_popup.setWindowTitle("Volume")
-            self.volume_popup.setWindowFlags(
-                Qt.WindowType.Tool | Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.FramelessWindowHint
-            )
+    def _adjust_volume(self, step):
+        self._on_volume_changed(round(self.config.get("volume", 1.0) * 100) + step)
 
-            layout = QVBoxLayout(self.volume_popup)
-            label = QLabel(self._current_volume_text())
-            layout.addWidget(label)
+    def _toggle_mute(self):
+        value = round(self._unmuted_volume * 100) if self.config.get("volume", 1.0) == 0 else 0
+        self._on_volume_changed(value)
 
-            slider = QSlider(Qt.Orientation.Horizontal)
-            slider.setRange(0, 100)
-            slider.setValue(int(self.config.get('volume', 1.0) * 100))
+    def _sync_volume_controls(self):
+        value = round(self.config.get("volume", 1.0) * 100)
+        self.volume_menu.setTitle(self._current_volume_text())
+        self.volume_down_action.setEnabled(value > 0)
+        self.volume_up_action.setEnabled(value < 100)
+        self.mute_action.setChecked(value == 0)
+        self.mute_action.setText("Unmute" if value == 0 else "Mute")
+        # Temporarily allow no selection for values between the presets.
+        self.volume_presets.setExclusive(False)
+        for action in self.volume_presets.actions():
+            action.setChecked(action.data() == value)
+        self.volume_presets.setExclusive(True)
+        self.now_playing.set_volume(value)
 
-            # Timer to auto-close after inactivity
-            close_timer = QTimer(self.volume_popup)
-            close_timer.setSingleShot(True)
-            # Close the popup when timer fires
-            close_timer.timeout.connect(self.volume_popup.accept)
+    def _refresh_now_playing(self):
+        self.now_playing.set_track(self.current_station, self.current_metadata, self.playing)
+        self.playback_action.setText("Stop playback" if self.playing else "Play")
+        self.playback_action.setIcon(QIcon.fromTheme("media-playback-stop" if self.playing else "media-playback-start"))
 
-            def schedule_close():
-                if close_timer.isActive():
-                    close_timer.stop()
-                close_timer.start(3000)  # 3 seconds
+    def _on_artwork_changed(self, pixmap, status):
+        self.now_playing.set_artwork(pixmap, status)
+        self.now_playing_action.setIcon(QIcon(pixmap) if not pixmap.isNull() else QIcon.fromTheme("audio-radio"))
 
-            def cancel_close():
-                if close_timer.isActive():
-                    close_timer.stop()
-
-            def on_slider(v):
-                # Update label and delegate to existing handler
-                label.setText(f"Volume: {int(v)}%")
-                self._on_volume_changed(int(v))
-                # restart auto-close countdown on each change
-                schedule_close()
-
-            slider.valueChanged.connect(on_slider)
-            # Manage timer around user interaction
-            slider.sliderPressed.connect(cancel_close)
-            slider.sliderReleased.connect(schedule_close)
-            layout.addWidget(slider)
-
-            # keep references for sync & cleanup
-            self.volume_popup.slider = slider
-            self.volume_popup.label = label
-            self.volume_popup.close_timer = close_timer
-
-            def on_closed(_):
-                self.volume_popup = None
-
-            self.volume_popup.finished.connect(on_closed)
-
-        # Update current value in case it changed elsewhere
-        current_val = int(round(self.config.get('volume', 1.0) * 100))
-        if self.volume_popup.slider.value() != current_val:
-            self.volume_popup.slider.blockSignals(True)
-            self.volume_popup.slider.setValue(current_val)
-            self.volume_popup.slider.blockSignals(False)
-        self.volume_popup.label.setText(self._current_volume_text())
-        # Ensure timer is not running before showing
-        if hasattr(self.volume_popup, 'close_timer') and self.volume_popup.close_timer.isActive():
-            self.volume_popup.close_timer.stop()
-
-        # Try to show near the cursor; Wayland may ignore the position
-        pos = QCursor.pos()
-        # Offset a bit so cursor doesn't cover it
-        self.volume_popup.move(pos + QPoint(12, 12))
-        self.volume_popup.show()
-        self.volume_popup.raise_()
-        self.volume_popup.activateWindow()
+    def _show_now_playing(self):
+        # Let the compositor place a normal window; global tray coordinates are
+        # not available on Wayland.
+        self.now_playing.show()
+        self.now_playing.activateWindow()
 
     def _show_about_dialog(self):
         """Show the About dialog with the bundled about.png image.
@@ -674,9 +672,13 @@ class TraydioApp(QObject):
 
         # Update volume
         volume = self.config.get('volume', 1.0)
-        if hasattr(self, 'volume_status_action'):
-            self.volume_status_action.setText(self._current_volume_text())
         self.player.set_volume(volume)
+        if volume:
+            self._unmuted_volume = volume
+        self._sync_volume_controls()
+        self.artwork.update(
+            self.current_metadata, self.config.get("online_artwork", False)
+        )
 
         # Update buffer settings on the player if changed
         new_buffer_settings = self.config.get('buffer_settings', {})
@@ -726,6 +728,7 @@ class TraydioApp(QObject):
         self._save_config()
         
         # Stop playback and recording
+        self.artwork.clear()
         self.player.stop()
         
         # Quit application

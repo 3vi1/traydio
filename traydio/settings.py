@@ -13,9 +13,11 @@ from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QListWidget, QListWidgetItem,
     QPushButton, QFileDialog, QComboBox, QDialogButtonBox, QGroupBox,
-    QFormLayout, QLineEdit, QTextEdit, QMessageBox, QTabWidget, QWidget
+    QFormLayout, QLineEdit, QTextEdit, QMessageBox, QTabWidget, QWidget, QCheckBox
 )
 from PyQt6.QtGui import QIcon, QIntValidator
+
+from traydio.station_browser import StationBrowserDialog
 
 
 class SettingsDialog(QDialog):
@@ -54,12 +56,14 @@ class SettingsDialog(QDialog):
         self.create_recording_tab()
         self.create_buffers_tab()
         self.create_icons_tab()
+        self.create_appearance_tab()
         
         # Add tabs to tab widget
         self.tab_widget.addTab(self.stations_tab, "Stations")
         self.tab_widget.addTab(self.recording_tab, "Recording")
         self.tab_widget.addTab(self.buffers_tab, "Buffers")
         self.tab_widget.addTab(self.icons_tab, "Icons")
+        self.tab_widget.addTab(self.appearance_tab, "Appearance")
 
         # Create button box with Apply support
         self.button_box = QDialogButtonBox(
@@ -83,6 +87,26 @@ class SettingsDialog(QDialog):
         self._last_applied_config = copy.deepcopy(self.config)
         self._dirty = False
         self._setup_dirty_tracking()
+
+    def create_appearance_tab(self):
+        self.appearance_tab = QWidget()
+        layout = QVBoxLayout(self.appearance_tab)
+        self.online_artwork_check = QCheckBox("Look up missing album artwork online")
+        self.online_artwork_check.setChecked(self.config.get("online_artwork", False))
+        layout.addWidget(self.online_artwork_check)
+        explanation = QLabel(
+            "Stream artwork is shown automatically. If enabled, missing covers "
+            "are looked up using the artist and track title via Apple's iTunes "
+            "Search API. This sends those names and your IP address to Apple; "
+            "covers are downloaded from Apple's artwork servers. Results are "
+            "cached in memory only. Combined 'Artist - Title' stream titles are "
+            "also supported. Tracks without artist/title or a matching "
+            "cover use the radio icon."
+        )
+        explanation.setWordWrap(True)
+        layout.addWidget(explanation)
+        layout.addStretch()
+
     def create_icons_tab(self):
         """Create and set up the tray icons tab."""
         self.icons_tab = QWidget()
@@ -375,6 +399,7 @@ class SettingsDialog(QDialog):
         """
         # Start with a deep copy of the current in-dialog config as base
         cfg = copy.deepcopy(self.config)
+        cfg["online_artwork"] = self.online_artwork_check.isChecked()
 
         # Update configuration from UI
         
@@ -468,6 +493,7 @@ class SettingsDialog(QDialog):
 
     def _setup_dirty_tracking(self):
         """Connect change signals to maintain Apply button enabled state."""
+        self.online_artwork_check.toggled.connect(self._on_form_changed)
         # Recording group fields
         self.recording_dir_edit.textChanged.connect(self._on_form_changed)
         self.recording_format_combo.currentIndexChanged.connect(self._on_form_changed)
@@ -540,13 +566,29 @@ class StationDialog(QDialog):
         self.button_box.rejected.connect(self.reject)
         
         # Add layouts to main layout
+        if station_data is None:
+            browse = QPushButton("Browse Online Stations...")
+            browse.clicked.connect(self._browse_online)
+            self.main_layout.addWidget(browse)
         self.main_layout.addLayout(self.form_layout)
         self.main_layout.addWidget(self.button_box)
         
         # Populate with existing data if provided
         if station_data:
             self.name_edit.setText(station_data['name'])
-            self.urls_edit.setText('\n'.join(station_data['urls']))
+            self.urls_edit.setPlainText('\n'.join(station_data['urls']))
+
+    def _browse_online(self):
+        dialog = StationBrowserDialog(self)
+        try:
+            dialog.search()
+            dialog.load_genres()
+            if dialog.exec() and dialog.selection is not None:
+                name, stream_url = dialog.selection
+                self.name_edit.setText(name)
+                self.urls_edit.setPlainText(stream_url)
+        finally:
+            dialog.deleteLater()
     
     def accept(self):
         """Validate input before accepting the dialog."""

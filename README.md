@@ -6,6 +6,8 @@ A lightweight internet radio player for Linux (KDE Plasma 6 friendly) that lives
 
 - System tray app with volume control and station picker
 - Now‑playing notifications with artist/title
+- Desktop-themed Now Playing view with album artwork, track details, playback and volume controls
+- Direct tray-menu volume steps, mute/unmute and percentage presets (no separate volume window needed)
 - Recording mode with RAM caching (encoded bytes)
   - Writes the previous track when the next one starts
   - Non‑WAV formats split into parts when cache exceeds your limit (e.g. `-1`, `-2`, …)
@@ -105,6 +107,43 @@ python -m traydio
 
 The app will place an icon in your system tray.
 
+### Adding stations
+
+In **Settings → Stations → Add Station**, enter a custom station name and one or
+more stream URLs, or choose **Browse Online Stations**. The browser loads popular
+stations from [Radio Browser](https://www.radio-browser.info/) and lets you search
+by station name. Pick a suggested Radio Browser genre/tag or type your own,
+then click **Search** to filter. Choose **Load More** to continue through the
+results. The tree groups stations by recognized genre tags; a station can appear
+under more than one genre. Stations without a recognized genre appear under
+**`<Unknown>`**, grouped by country and, when available, state or province.
+Select a station and choose
+**Use Station** to fill the editable name and stream URL before saving.
+Opening the browser sends a request to Radio Browser, including your IP address
+and any search terms; manual entry does not use the directory.
+
+### Playback, volume and artwork
+
+- Left-click or middle-click the tray icon to toggle playback, as before.
+- Right-click for the tray menu. **Volume** offers 5% up/down steps, mute/unmute
+  (restoring the previous level), and 0/25/50/75/100% presets without opening a window.
+- Choose **Now Playing...** for a persistent, modeless player view with cover art,
+  artist/title/album, a play/stop button, and a keyboard-accessible volume slider.
+  Closing it leaves playback running.
+- Artwork embedded in the stream is displayed automatically. Enable **Settings →
+  Appearance → Look up missing album artwork online** to retrieve missing covers
+  via Apple's iTunes Search API. This is **off by default**: enabling it sends the
+  artist and title and exposes your IP address to Apple; artwork is downloaded
+  from Apple's artwork servers. Results are cached only in memory (up to 32 tracks).
+  Streams must provide artist and title (separate tags or a combined
+  `Artist - Title` stream title) for online lookup. Missing matches,
+  missing metadata, and network failures leave a radio-icon placeholder; playback
+  is never blocked by a lookup.
+- Plasma/Wayland tray menus use ordinary exported menu actions rather than an
+  embedded widget slider, which Plasma may not render. The Now Playing window
+  follows the Qt desktop palette and is placed by the compositor, without X11
+  positioning or global input hooks.
+
 ## Global Shortcut (KDE Plasma 6, Wayland)
 
 Traydio exposes a D‑Bus method so you can bind any global keyboard shortcut to toggle playback:
@@ -145,6 +184,7 @@ You can adjust the RAM cache limit and notification durations in Settings → Re
 - Config file: `~/.config/traydio/config.json`
 - Default recording directory: `~/Music`
 - Change stations, recording format, RAM cache limit, and buffer settings from the Settings dialog.
+- Optional online cover lookup is controlled by `online_artwork` (default `false`).
 
 ## Tray icons
 
@@ -172,3 +212,14 @@ Upgrade/migration
 ## License
 
 MIT (see repository license if present).
+
+## Tests
+
+Run the UI/artwork regression tests without opening windows or making network requests:
+
+```bash
+QT_QPA_PLATFORM=offscreen python3 -m unittest discover -s tests -v
+```
+
+The tests require the same Python and GStreamer dependencies as the app. On a
+Wayland desktop, use `QT_QPA_PLATFORM=wayland` to exercise the native Qt backend.
